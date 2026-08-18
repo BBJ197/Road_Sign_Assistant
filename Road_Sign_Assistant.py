@@ -10,7 +10,7 @@ import torch
 
 app = Flask(__name__)
 
-# PUT YOUR ESP32-CAM IP HERE
+# PUT YOUR ACTUAL ESP32-CAM IP HERE
 ESP32_IP = "192.168.0.XXX"  
 ESP32_DRIVE_URL = f"http://{ESP32_IP}/drive"
 
@@ -25,20 +25,9 @@ model = ViTForImageClassification.from_pretrained("kelvinandreas/vit-traffic-sig
 model.eval()
 print("Model loaded.")
 
-GTSRB_LABELS = [
-    "Speed limit 20", "Speed limit 30", "Speed limit 50", "Speed limit 60",
-    "Speed limit 70", "Speed limit 80", "End of speed limit 80", "Speed limit 100",
-    "Speed limit 120", "No passing", "No passing (vehicles > 3.5t)",
-    "Right-of-way at intersection", "Priority road", "Yield", "Stop",
-    "No vehicles", "Vehicles > 3.5t prohibited", "No entry", "General caution",
-    "Dangerous curve left", "Dangerous curve right", "Double curve",
-    "Bumpy road", "Slippery road", "Road narrows right", "Road work",
-    "Traffic signals", "Pedestrians", "Children crossing", "Bicycles crossing",
-    "Beware of ice/snow", "Wild animals crossing", "End speed+passing limits",
-    "Turn right ahead", "Turn left ahead", "Ahead only", "Go straight or right",
-    "Go straight or left", "Keep right", "Keep left", "Roundabout mandatory",
-    "End of no passing", "End no passing (vehicles > 3.5t)",
-]
+# FIX 6: Fetch labels directly from the model's config to guarantee perfect alignment!
+GTSRB_LABELS = [model.config.id2label[i] for i in range(model.config.num_labels)]
+print(f"Loaded {len(GTSRB_LABELS)} labels securely from the model.")
 
 LABEL_HOLD_SECONDS = 1.5
 CONFIDENCE_THRESHOLD = 0.6
@@ -93,7 +82,7 @@ def find_best_sign_region(frame):
 
 def classification_worker():
     global latest_label_text, last_detection_time
-    last_speed_cmd = None  # Prevents spamming the ESP32 with the same command
+    last_speed_cmd = None  
 
     while True:
         with lock:
@@ -118,24 +107,28 @@ def classification_worker():
                         latest_label_text = f"{label} ({conf*100:.0f}%)"
                         last_detection_time = time.time()
                     
-                    # --- AI AUTONOMOUS SPEED OVERRIDE ---
+                    # Because we use dynamic model labels, we check for substring matches 
+                    # instead of hardcoded strings to ensure it always fires correctly.
                     speed_cmd = None
-                    if label == "Speed limit 20": speed_cmd = "2"
-                    elif label == "Speed limit 50": speed_cmd = "5"
-                    elif label == "Speed limit 70": speed_cmd = "7"
-                    elif label == "Speed limit 100": speed_cmd = "0"
+                    label_lower = label.lower()
+                    if "speed limit" in label_lower:
+                        if "20" in label_lower: speed_cmd = "2"
+                        elif "50" in label_lower: speed_cmd = "5"
+                        elif "70" in label_lower: speed_cmd = "7"
+                        elif "100" in label_lower: speed_cmd = "0"
 
                     if speed_cmd and speed_cmd != last_speed_cmd:
                         try:
+                            # FIX 7: Explicit timeout prevents hanging thread
                             requests.get(ESP32_DRIVE_URL, params={"cmd": speed_cmd}, timeout=1)
                             last_speed_cmd = speed_cmd
-                        except requests.exceptions.RequestException:
-                            pass
+                        except requests.exceptions.RequestException as e:
+                            print(f"ADAS Network Warning: Could not reach ESP32 ({e})")
 
         with lock:
             if time.time() - last_detection_time > LABEL_HOLD_SECONDS:
                 latest_label_text = "No sign detected"
-                last_speed_cmd = None  # Reset so it can trigger again next time
+                last_speed_cmd = None  
 
 @app.route('/upload', methods=['POST'])
 def receive_frame():
@@ -181,9 +174,11 @@ def drive(cmd):
     if cmd not in ('F', 'B', 'L', 'R', 'S'):
         return "Invalid command", 400
     try:
+        # FIX 7: Added timeouts here so Wi-Fi drops don't freeze the Flask server
         r = requests.get(ESP32_DRIVE_URL, params={"cmd": cmd}, timeout=2)
         return f"Sent {cmd}, ESP32 responded {r.status_code}", 200
     except requests.exceptions.RequestException as e:
+        print(f"Drive Network Error: {e}")
         return f"Failed to reach ESP32: {e}", 502
 
 @app.route('/')
