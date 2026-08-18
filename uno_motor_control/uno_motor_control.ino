@@ -1,34 +1,9 @@
-/*
- * Arduino Uno - motor control receiver
- *
- * This replaces the Bluetooth (HC-05) input side of your existing car
- * project. The command source is now the ESP32-CAM instead of a phone's
- * Bluetooth connection - but the command protocol (single characters:
- * F/B/L/R/S) and your existing motor-driving logic can stay the same.
- *
- * If you already have working motor code from your Bluetooth project,
- * KEEP your motor functions (moveForward(), moveBackward(), etc. or your
- * digitalWrite/analogWrite logic) and just replace how commands are read -
- * swap your old SoftwareSerial(HC-05 RX/TX pins) for this one, wired to
- * the ESP32 instead of the Bluetooth module.
- *
- * Wiring:
- *   Uno pin 10 (RX) <- ESP32 GPIO15 (TX)      [direct wire is fine, 3.3V into Uno reads as HIGH]
- *   Uno pin 11 (TX) -> voltage divider -> ESP32 GPIO14 (RX)
- *     (e.g. Uno TX -> 1k resistor -> ESP32 RX -> 2k resistor -> GND)
- *     This drops the Uno's 5V signal down to a safe ~3.3V for the ESP32.
- */
-
 #include <SoftwareSerial.h>
 
 #define ESP_RX_PIN 10  // Uno RX <- ESP32 TX
-#define ESP_TX_PIN 11  // Uno TX -> (through divider) -> ESP32 RX
+#define ESP_TX_PIN 11  // Uno TX -> ESP32 RX
 SoftwareSerial espSerial(ESP_RX_PIN, ESP_TX_PIN);
 
-// ---------------------------------------------------------------------------
-// Motor driver pins - adjust these to match your existing wiring
-// (example assumes a generic L298N-style driver)
-// ---------------------------------------------------------------------------
 #define ENA 5   // left motor speed (PWM)
 #define IN1 6
 #define IN2 7
@@ -36,66 +11,66 @@ SoftwareSerial espSerial(ESP_RX_PIN, ESP_TX_PIN);
 #define IN3 8
 #define IN4 4
 
-const int MOTOR_SPEED = 200;  // 0-255
+int currentSpeed = 255;  // Default max speed
+char currentDirection = 'S'; 
 
 void stopMotors() {
-    digitalWrite(IN1, LOW);
-    digitalWrite(IN2, LOW);
-    digitalWrite(IN3, LOW);
-    digitalWrite(IN4, LOW);
+    currentDirection = 'S';
+    digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
+    digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
     analogWrite(ENA, 0);
     analogWrite(ENB, 0);
 }
 
 void moveForward() {
-    digitalWrite(IN1, HIGH);
-    digitalWrite(IN2, LOW);
-    digitalWrite(IN3, HIGH);
-    digitalWrite(IN4, LOW);
-    analogWrite(ENA, MOTOR_SPEED);
-    analogWrite(ENB, MOTOR_SPEED);
+    currentDirection = 'F';
+    digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);
+    digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);
+    analogWrite(ENA, currentSpeed);
+    analogWrite(ENB, currentSpeed);
 }
 
 void moveBackward() {
-    digitalWrite(IN1, LOW);
-    digitalWrite(IN2, HIGH);
-    digitalWrite(IN3, LOW);
-    digitalWrite(IN4, HIGH);
-    analogWrite(ENA, MOTOR_SPEED);
-    analogWrite(ENB, MOTOR_SPEED);
+    currentDirection = 'B';
+    digitalWrite(IN1, LOW); digitalWrite(IN2, HIGH);
+    digitalWrite(IN3, LOW); digitalWrite(IN4, HIGH);
+    analogWrite(ENA, currentSpeed);
+    analogWrite(ENB, currentSpeed);
 }
 
 void turnLeft() {
-    digitalWrite(IN1, LOW);
-    digitalWrite(IN2, HIGH);
-    digitalWrite(IN3, HIGH);
-    digitalWrite(IN4, LOW);
-    analogWrite(ENA, MOTOR_SPEED);
-    analogWrite(ENB, MOTOR_SPEED);
+    currentDirection = 'L';
+    digitalWrite(IN1, LOW); digitalWrite(IN2, HIGH);
+    digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);
+    analogWrite(ENA, currentSpeed);
+    analogWrite(ENB, currentSpeed);
 }
 
 void turnRight() {
-    digitalWrite(IN1, HIGH);
-    digitalWrite(IN2, LOW);
-    digitalWrite(IN3, LOW);
-    digitalWrite(IN4, HIGH);
-    analogWrite(ENA, MOTOR_SPEED);
-    analogWrite(ENB, MOTOR_SPEED);
+    currentDirection = 'R';
+    digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);
+    digitalWrite(IN3, LOW); digitalWrite(IN4, HIGH);
+    analogWrite(ENA, currentSpeed);
+    analogWrite(ENB, currentSpeed);
+}
+
+// Instantly applies a new speed to whatever the car is currently doing
+void updateSpeed() {
+    if (currentDirection == 'F') moveForward();
+    else if (currentDirection == 'B') moveBackward();
+    else if (currentDirection == 'L') turnLeft();
+    else if (currentDirection == 'R') turnRight();
 }
 
 void setup() {
-    Serial.begin(9600);       // USB serial, for debugging via your PC
-    espSerial.begin(9600);    // link to ESP32
+    Serial.begin(9600);
+    espSerial.begin(9600);
 
-    pinMode(ENA, OUTPUT);
-    pinMode(IN1, OUTPUT);
-    pinMode(IN2, OUTPUT);
-    pinMode(ENB, OUTPUT);
-    pinMode(IN3, OUTPUT);
-    pinMode(IN4, OUTPUT);
+    pinMode(ENA, OUTPUT); pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
+    pinMode(ENB, OUTPUT); pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
 
     stopMotors();
-    Serial.println("Ready - waiting for commands from ESP32...");
+    Serial.println("Ready - waiting for commands...");
 }
 
 void loop() {
@@ -103,12 +78,34 @@ void loop() {
         char cmd = espSerial.read();
 
         switch (cmd) {
-            case 'F': moveForward();  Serial.println("Forward");  break;
-            case 'B': moveBackward(); Serial.println("Backward"); break;
-            case 'L': turnLeft();     Serial.println("Left");     break;
-            case 'R': turnRight();    Serial.println("Right");    break;
-            case 'S': stopMotors();   Serial.println("Stop");     break;
-            default: break;  // ignore unknown/garbage bytes
+            // Direction Commands
+            case 'F': moveForward();  break;
+            case 'B': moveBackward(); break;
+            case 'L': turnLeft();     break;
+            case 'R': turnRight();    break;
+            case 'S': stopMotors();   break;
+            
+            // Auto-Speed Control Commands sent by AI
+            case '2': 
+                currentSpeed = 100; // ~40% power
+                Serial.println("AI Override: Speed Limit 20"); 
+                updateSpeed(); 
+                break;
+            case '5': 
+                currentSpeed = 150; // ~60% power
+                Serial.println("AI Override: Speed Limit 50"); 
+                updateSpeed(); 
+                break;
+            case '7': 
+                currentSpeed = 200; // ~80% power
+                Serial.println("AI Override: Speed Limit 70"); 
+                updateSpeed(); 
+                break;
+            case '0': 
+                currentSpeed = 255; // 100% power
+                Serial.println("AI Override: Speed Limit 100"); 
+                updateSpeed(); 
+                break;
         }
     }
 }
