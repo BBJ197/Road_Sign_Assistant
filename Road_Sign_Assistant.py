@@ -1,118 +1,167 @@
-from flask import Flask, request, Response
+"""
+ESP32-CAM receiver server.
+
+- Receives JPEG frames posted to /upload
+- Streams the latest frame to a browser at /video_feed
+- If a TFLite model is present (MODEL_PATH), runs inference on every
+  incoming frame and exposes the latest prediction at /prediction
+
+Run with:
+    python3 server.py
+
+Then point ngrok at this port, e.g.:
+    ngrok http 5000
+"""
+
+import time
+import threading
+
 import cv2
 import numpy as np
-import time
+from flask import Flask, request, Response, jsonify
 
 app = Flask(__name__)
 
-# Global variable to hold the latest processed frame
-latest_processed_frame = None
+# ---------------------------------------------------------------------------
+# Shared state (protected by a lock since Flask's dev server is multithreaded)
+# ---------------------------------------------------------------------------
+lock = threading.Lock()
+latest_frame_bytes = None      # raw JPEG bytes, as received from the ESP32
+latest_prediction = {"class": None, "confidence": 0.0}
 
-def detect_traffic_signs(frame):
-    """
-    OpenCV Vision Pipeline: Detects red traffic signs and draws bounding boxes.
-    """
-    # 1. Convert BGR to HSV for easier color filtering
-    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    
-    # 2. Define OpenCV HSV range for RED (Red wraps around the 0-180 hue scale)
-    lower_red1 = np.array([0, 70, 50])
-    upper_red1 = np.array([10, 255, 255])
-    lower_red2 = np.array([160, 70, 50])
-    upper_red2 = np.array([180, 255, 255])
-    
-    # Create masks to isolate red pixels
-    mask1 = cv2.inRange(hsv, lower_red1, upper_red1)
-    mask2 = cv2.inRange(hsv, lower_red2, upper_red2)
-    mask = mask1 + mask2
-    
-    # 3. Find contours (shapes) in the red mask
-    contours, _ = cv2.findContours(mask, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
-    
-    for cnt in contours:
-        area = cv2.contourArea(cnt)
-        if area > 400: # Filter out small background noise
-            # 4. Draw bounding box and label on the actual frame
-            x, y, w, h = cv2.boundingRect(cnt)
-            cv2.rectangle(frame, (x, y), (x+w, y+h), (0, 255, 0), 2)
-            cv2.putText(frame, "Sign Detected", (x, y - 10), 
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
-            
-    return frame
+# ---------------------------------------------------------------------------
+# Optional TFLite model
+# Set MODEL_PATH to a real .tflite file to enable inference.
+# Leave as None to just run the server as a plain video relay.
+# ---------------------------------------------------------------------------
+MODEL_PATH = None  # e.g. "gtsrb_model.tflite"
+INPUT_SIZE = (32, 32)  # match your model's expected input dimensions
+LABELS = []  # e.g. ["stop", "50", "left", ...] in the order the model outputs them
 
-@app.route('/upload', methods=['POST'])
+interpreter = None
+input_details = None
+output_details = None
+
+if MODEL_PATH:
+    import tensorflow as tf
+    interpreter = tf.lite.Interpreter(model_path=MODEL_PATH)
+    interpreter.allocate_tensors()
+    input_details = interpreter.get_input_details()
+    output_details = interpreter.get_output_details()
+    print(f"Loaded model: {MODEL_PATH}")
+
+
+def run_inference(frame):
+    """Run the TFLite model on a single BGR frame (numpy array)."""
+    global latest_prediction
+
+    resized = cv2.resize(frame, INPUT_SIZE)
+    rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+    input_data = np.expand_dims(rgb.astype(np.float32) / 255.0, axis=0)
+
+    interpreter.set_tensor(input_details[0]["index"], input_data)
+    interpreter.invoke()
+    output = interpreter.get_tensor(output_details[0]["index"])[0]
+
+    class_id = int(np.argmax(output))
+    confidence = float(np.max(output))
+    label = LABELS[class_id] if class_id < len(LABELS) else str(class_id)
+
+    with lock:
+        latest_prediction = {"class": label, "confidence": confidence}
+
+
+# ---------------------------------------------------------------------------
+# Routes
+# ---------------------------------------------------------------------------
+@app.route("/upload", methods=["POST"])
 def receive_frame():
-    global latest_processed_frame
-    
+    global latest_frame_bytes
+
     img_data = request.data
     if not img_data:
         return "No image data", 400
-    
-    # Decode the JPEG sent by the ESP32-CAM
+
+    # Quick validity check without a full decode/re-encode round trip
     np_arr = np.frombuffer(img_data, np.uint8)
     frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-    
     if frame is None:
         return "Invalid image", 400
 
-    # --- RUN THE AI/VISION PIPELINE ---
-    # This justifies decoding the frame: we modify it before sending to the browser
-    processed_frame = detect_traffic_signs(frame)
-    
-    # Store it for the web stream
-    latest_processed_frame = processed_frame
+    with lock:
+        latest_frame_bytes = img_data  # store raw bytes, no re-encoding needed
+
+    if interpreter is not None:
+        run_inference(frame)
 
     return "OK", 200
 
+
 def generate_stream():
-    global latest_processed_frame
     while True:
-        # BUG FIX: No busy-waiting. Sleep if there's no new frame.
-        if latest_processed_frame is None:
-            time.sleep(0.05)
-            continue
-            
-        # Re-encode the processed frame (with bounding boxes) back to JPEG
-        ret, buffer = cv2.imencode('.jpg', latest_processed_frame)
-        if not ret:
-            time.sleep(0.05)
-            continue
-            
-        frame_bytes = buffer.tobytes()
-        
-        # Yield the frame to the browser
-        yield (b'--frame\r\n'
-               b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
-        
-        # BUG FIX: Cap stream at ~30 FPS to prevent burning CPU
-        time.sleep(0.03)
+        with lock:
+            frame_bytes = latest_frame_bytes
 
-@app.route('/video_feed')
+        if frame_bytes is None:
+            time.sleep(0.05)
+            continue
+
+        yield (
+            b"--frame\r\n"
+            b"Content-Type: image/jpeg\r\n\r\n" + frame_bytes + b"\r\n"
+        )
+        time.sleep(0.03)  # cap streaming rate
+
+
+@app.route("/video_feed")
 def video_feed():
-    return Response(generate_stream(),
-                    mimetype='multipart/x-mixed-replace; boundary=frame')
+    return Response(
+        generate_stream(),
+        mimetype="multipart/x-mixed-replace; boundary=frame",
+    )
 
-@app.route('/')
+
+@app.route("/prediction")
+def prediction():
+    with lock:
+        return jsonify(latest_prediction)
+
+
+@app.route("/")
 def home():
-    return '''
+    return """
     <!DOCTYPE html>
     <html>
     <head>
-        <title>ESP32-CAM Vision Stream</title>
+        <title>ESP32-CAM Live Video Stream</title>
         <style>
             body { font-family: sans-serif; text-align: center; background: #111; color: #fff; padding-top: 30px; }
             img { border: 3px solid #00ffcc; border-radius: 8px; max-width: 90%; }
+            #pred { margin-top: 15px; font-size: 1.2em; }
         </style>
     </head>
     <body>
-        <h2>Live Traffic Sign Detection</h2>
-        <p>Hold a red Stop sign or Speed Limit sign in front of the ESP32-CAM.</p>
+        <h2>ESP32-CAM Live Stream</h2>
         <img src="/video_feed" alt="Waiting for camera stream..." />
+        <div id="pred">Prediction: --</div>
+        <script>
+            async function pollPrediction() {
+                try {
+                    const res = await fetch('/prediction');
+                    const data = await res.json();
+                    document.getElementById('pred').innerText =
+                        `Prediction: ${data.class ?? '--'} (${(data.confidence * 100).toFixed(1)}%)`;
+                } catch (e) { /* ignore transient errors */ }
+                setTimeout(pollPrediction, 500);
+            }
+            pollPrediction();
+        </script>
     </body>
     </html>
-    '''
+    """
 
-if __name__ == '__main__':
-    # BUG FIX 1: threaded=True prevents Flask from blocking the ESP32 POST requests
-    # BUG FIX 2: port=5000 avoids Windows/Linux admin permission errors
-    app.run(host='0.0.0.0', port=5000, threaded=True)
+
+if __name__ == "__main__":
+    # Port 80 requires root/admin on most systems - use 5000 and let
+    # ngrok expose it publicly (ngrok http 5000).
+    app.run(host="0.0.0.0", port=5000, threaded=True)
