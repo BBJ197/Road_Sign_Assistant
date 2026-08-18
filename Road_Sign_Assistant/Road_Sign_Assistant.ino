@@ -7,7 +7,7 @@ const char* ssid = "Bbj";
 const char* password = "11111111";
 
 // Paste your active ngrok public URL here (append /upload)
-const char* serverUrl = "https://immovably-resistant-directed.ngrok-free.dev";
+const char* serverUrl = "https://immovably-resistant-directed.ngrok-free.dev/upload";
 
 // AI-Thinker OV2640 Pin definitions
 #define PWDN_GPIO_NUM     32
