@@ -2,12 +2,20 @@ from flask import Flask, request, Response
 import cv2
 import numpy as np
 import time
+import threading
 from PIL import Image
 from transformers import ViTForImageClassification, ViTImageProcessor
 import torch
 
 app = Flask(__name__)
-latest_processed_frame = None
+
+# ---------------------------------------------------------------------------
+# Shared state, protected by a lock
+# ---------------------------------------------------------------------------
+lock = threading.Lock()
+latest_raw_frame = None          # most recent frame from the ESP32 (BGR, no overlay)
+latest_label_text = "No sign detected"
+last_detection_time = 0
 
 # ---------------------------------------------------------------------------
 # Load the pretrained GTSRB classifier once at startup
@@ -34,9 +42,19 @@ GTSRB_LABELS = [
     "End of no passing", "End no passing (vehicles > 3.5t)",
 ]
 
-# Only classify every Nth frame with a detected region, to keep things fast
-FRAME_SKIP = 2
-frame_counter = 0
+LABEL_HOLD_SECONDS = 1.5
+
+# Minimum model confidence to trust a classification. Below this, treat it
+# as "not actually a sign" (helps reject faces/skin/random red-ish objects).
+CONFIDENCE_THRESHOLD = 0.6
+
+# Shape filtering: signs are compact, fairly regular blobs (circle/triangle/
+# octagon). A triangular warning sign only fills ~50% of its bounding box,
+# so the threshold needs to be loose enough to allow triangles through
+# while still rejecting very irregular shapes like faces.
+MIN_EXTENT = 0.40         # contour area must fill at least this fraction of its bounding box
+MAX_ASPECT_SKEW = 1.8     # reject boxes that are too elongated (w/h or h/w)
+MIN_AREA = 800            # ignore tiny specks (raise if you get noise, lower if signs are small/far)
 
 
 def classify_crop(crop_bgr):
@@ -55,54 +73,98 @@ def classify_crop(crop_bgr):
     return label, confidence
 
 
-def detect_traffic_signs(frame):
-    global frame_counter
-    frame_counter += 1
-    do_classify = (frame_counter % FRAME_SKIP == 0)
-
+def find_best_sign_region(frame):
+    """Locate the best candidate sign region in the frame, or None."""
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
 
-    # Red signs (stop, no-entry, speed limits, yield border, etc.)
     lower_red1 = np.array([0, 70, 50])
     upper_red1 = np.array([10, 255, 255])
     lower_red2 = np.array([160, 70, 50])
     upper_red2 = np.array([180, 255, 255])
     red_mask = cv2.inRange(hsv, lower_red1, upper_red1) + cv2.inRange(hsv, lower_red2, upper_red2)
 
-    # Blue signs (mandatory direction signs, e.g. "turn right", "ahead only")
     lower_blue = np.array([100, 70, 50])
     upper_blue = np.array([130, 255, 255])
     blue_mask = cv2.inRange(hsv, lower_blue, upper_blue)
 
     mask = red_mask + blue_mask
-    contours, _ = cv2.findContours(mask, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
 
+    # Clean up noise: remove small specks, close small gaps in the sign's mask
+    kernel = np.ones((5, 5), np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    best_cnt = None
+    best_area = MIN_AREA
     for cnt in contours:
-        if cv2.contourArea(cnt) > 400:
-            x, y, w, h = cv2.boundingRect(cnt)
+        area = cv2.contourArea(cnt)
+        if area <= best_area:
+            continue
 
-            label_text = "Sign"
-            if do_classify:
-                # Pad the crop slightly so the sign isn't cut off tight
-                pad = 10
-                x1, y1 = max(0, x - pad), max(0, y - pad)
-                x2, y2 = min(frame.shape[1], x + w + pad), min(frame.shape[0], y + h + pad)
-                crop = frame[y1:y2, x1:x2]
+        x, y, w, h = cv2.boundingRect(cnt)
+        bbox_area = w * h
+        if bbox_area == 0:
+            continue
 
-                if crop.size > 0:
-                    label, conf = classify_crop(crop)
-                    label_text = f"{label} ({conf*100:.0f}%)"
+        extent = area / bbox_area
+        aspect = max(w / h, h / w) if h > 0 and w > 0 else 999
 
-            cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 255, 0), 2)
-            cv2.putText(frame, label_text, (x, y - 10),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
+        if extent < MIN_EXTENT or aspect > MAX_ASPECT_SKEW:
+            continue
 
-    return frame
+        best_area = area
+        best_cnt = cnt
+
+    if best_cnt is None:
+        return None
+
+    return cv2.boundingRect(best_cnt)
+
+
+def classification_worker():
+    """Runs continuously in the background: grabs the latest frame, finds
+    and classifies a sign if present, updates the shared label text.
+    Kept separate from the video stream so classification latency never
+    blocks or slows down the live video."""
+    global latest_label_text, last_detection_time
+
+    while True:
+        with lock:
+            frame = latest_raw_frame.copy() if latest_raw_frame is not None else None
+
+        if frame is None:
+            time.sleep(0.05)
+            continue
+
+        bbox = find_best_sign_region(frame)
+
+        if bbox is not None:
+            x, y, w, h = bbox
+            pad = int(max(w, h) * 0.15)  # proportional padding, scales with sign size
+            x1, y1 = max(0, x - pad), max(0, y - pad)
+            x2, y2 = min(frame.shape[1], x + w + pad), min(frame.shape[0], y + h + pad)
+            crop = frame[y1:y2, x1:x2]
+
+            if crop.size > 0:
+                label, conf = classify_crop(crop)
+                if conf >= CONFIDENCE_THRESHOLD:
+                    with lock:
+                        latest_label_text = f"{label} ({conf*100:.0f}%)"
+                        last_detection_time = time.time()
+
+        with lock:
+            if time.time() - last_detection_time > LABEL_HOLD_SECONDS:
+                latest_label_text = "No sign detected"
+
+        # No sleep needed here - classify_crop() itself takes long enough
+        # (CPU-bound model inference) to naturally pace this loop.
 
 
 @app.route('/upload', methods=['POST'])
 def receive_frame():
-    global latest_processed_frame
+    global latest_raw_frame
 
     if not request.data:
         return "No image data", 400
@@ -111,18 +173,34 @@ def receive_frame():
     frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
 
     if frame is not None:
-        latest_processed_frame = detect_traffic_signs(frame)
+        with lock:
+            latest_raw_frame = frame
+
     return "OK", 200
 
 
 def generate_stream():
-    global latest_processed_frame
     while True:
-        if latest_processed_frame is None:
+        with lock:
+            frame = latest_raw_frame.copy() if latest_raw_frame is not None else None
+            label_text = latest_label_text
+
+        if frame is None:
             time.sleep(0.05)
             continue
 
-        ret, buffer = cv2.imencode('.jpg', latest_processed_frame)
+        # Draw the label banner fresh each stream frame - stream stays fast
+        # and always shows the current frame with whatever the latest known
+        # label is, regardless of how long classification itself is taking.
+        h_frame, w_frame = frame.shape[:2]
+        banner_height = 40
+        overlay = frame.copy()
+        cv2.rectangle(overlay, (0, h_frame - banner_height), (w_frame, h_frame), (0, 0, 0), -1)
+        frame = cv2.addWeighted(overlay, 0.6, frame, 0.4, 0)
+        cv2.putText(frame, label_text, (10, h_frame - 12),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+
+        ret, buffer = cv2.imencode('.jpg', frame)
         if not ret:
             time.sleep(0.05)
             continue
@@ -152,4 +230,6 @@ def home():
 
 
 if __name__ == '__main__':
+    worker = threading.Thread(target=classification_worker, daemon=True)
+    worker.start()
     app.run(host='0.0.0.0', port=5000, threaded=True)
