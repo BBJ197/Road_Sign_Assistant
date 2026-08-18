@@ -6,7 +6,7 @@
 const char* ssid     = "Bbj";
 const char* password = "11111111";
 
-// CHANGE THIS TO YOUR PC'S IP ADDRESS
+// PUT YOUR ACTUAL PC IP HERE
 const char* serverUrl = "http://192.168.0.4:5000/upload";  
 
 #define PWDN_GPIO_NUM     32
@@ -26,8 +26,8 @@ const char* serverUrl = "http://192.168.0.4:5000/upload";
 #define HREF_GPIO_NUM     23
 #define PCLK_GPIO_NUM     22
 
-#define UNO_RX_PIN 14  
-#define UNO_TX_PIN 15  // connect this to Uno pin 10
+#define UNO_RX_PIN 14  // Unused (prevents 5V damage)
+#define UNO_TX_PIN 15  // ESP32 TX -> Uno RX
 HardwareSerial UnoSerial(2);
 
 WebServer server(80);
@@ -69,8 +69,6 @@ void setupCamera() {
     config.pin_pclk     = PCLK_GPIO_NUM;
     config.pin_vsync    = VSYNC_GPIO_NUM;
     config.pin_href     = HREF_GPIO_NUM;
-    config.pin_sscb_sda = SIOD_GPIO_NUM;
-    config.pin_sscb_scl = SIOC_GPIO_NUM;
     config.pin_pwdn     = PWDN_GPIO_NUM;
     config.pin_reset    = RESET_GPIO_NUM;
     config.xclk_freq_hz = 20000000;
@@ -79,18 +77,43 @@ void setupCamera() {
     config.jpeg_quality = 12;
     config.fb_count     = 1;
 
-    esp_camera_init(&config);
+    // FIX 5: Use the corrected 'sccb' naming convention for newer boards
+    // (If this throws an error during compiling, change "sccb" back to "sscb")
+    config.pin_sccb_sda = SIOD_GPIO_NUM;
+    config.pin_sccb_scl = SIOC_GPIO_NUM;
+
+    // FIX 4: Explicitly set fb_location based on available hardware memory
+    if (psramFound()) {
+        config.fb_location = CAMERA_FB_IN_PSRAM;
+    } else {
+        config.fb_location = CAMERA_FB_IN_DRAM;
+    }
+
+    // FIX 3: Catch esp_camera_init() errors instead of failing silently
+    esp_err_t err = esp_camera_init(&config);
+    if (err != ESP_OK) {
+        Serial.printf("CRITICAL ERROR: Camera init failed with error 0x%x\n", err);
+        Serial.println("Check power supply! ESP32-CAM requires a solid 5V/2A source.");
+        while (1) { delay(1000); } // Halt execution
+    }
+    Serial.println("Camera initialized successfully!");
 }
 
 void sendFrame() {
     camera_fb_t *fb = esp_camera_fb_get();
-    if (!fb) return;
+    if (!fb) {
+        Serial.println("Failed to capture frame.");
+        return;
+    }
 
     if (WiFi.status() == WL_CONNECTED) {
         HTTPClient http;
         http.begin(serverUrl);
         http.addHeader("Content-Type", "image/jpeg");
-        http.setTimeout(5000);
+        
+        // FIX 7: Short timeout prevents sendFrame() from blocking the drive commands
+        http.setTimeout(1000); 
+        
         http.POST(fb->buf, fb->len);
         http.end();
     }
@@ -106,7 +129,6 @@ void handleDrive() {
     String cmd = server.arg("cmd");
     cmd.toUpperCase();
 
-    // UPDATED: Now accepts FBLRS (direction) AND 2570 (speed)
     if (cmd.length() != 1 || "FBLRS2570".indexOf(cmd) < 0) {
         server.send(400, "text/plain", "Invalid cmd");
         return;
@@ -119,6 +141,8 @@ void handleDrive() {
 void setup() {
     Serial.begin(115200);
     delay(1000);
+    
+    // FIX 1: This sketch is strictly for the ESP32. 
     UnoSerial.begin(9600, SERIAL_8N1, UNO_RX_PIN, UNO_TX_PIN);
 
     connectWiFi();
@@ -130,6 +154,7 @@ void setup() {
 
 void loop() {
     if (WiFi.status() != WL_CONNECTED) connectWiFi();
+    
     server.handleClient();
 
     unsigned long now = millis();
