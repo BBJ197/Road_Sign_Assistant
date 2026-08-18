@@ -7,7 +7,7 @@ const char* ssid = "Bbj";
 const char* password = "11111111";
 
 // Paste your active ngrok public URL here (append /upload)
-const char* serverUrl = "https://immovably-resistant-directed.ngrok-free.dev/upload";
+const char* serverUrl = "http://immovably-resistant-directed.ngrok-free.dev/upload";
 
 // AI-Thinker OV2640 Pin definitions
 #define PWDN_GPIO_NUM     32
@@ -77,24 +77,31 @@ void loop() {
     camera_fb_t *fb = esp_camera_fb_get();
     if (!fb) {
         Serial.println("Camera capture failed");
-        delay(100);
+        delay(1000);
         return;
     }
 
     if (WiFi.status() == WL_CONNECTED) {
         HTTPClient http;
         http.begin(serverUrl);
+
+        // ---> ADD IT RIGHT HERE <---
+        http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+
         http.addHeader("Content-Type", "image/jpeg");
         
         int httpResponseCode = http.POST(fb->buf, fb->len);
         if (httpResponseCode > 0) {
-            // Frame successfully delivered to Python server
+            Serial.printf("Frame sent! Response: %d\n", httpResponseCode);
         } else {
-            Serial.printf("HTTP POST failed, error: %s\n", http.errorToString(httpResponseCode).c_str());
+            Serial.printf("POST failed: %s (Code: %d)\n", http.errorToString(httpResponseCode).c_str(), httpResponseCode);
         }
         http.end();
+    } else {
+        Serial.println("WiFi disconnected, reconnecting...");
+        WiFi.reconnect();
     }
 
     esp_camera_fb_return(fb);
-    delay(100); // Frame pacing (~5–8 FPS over internet connection)
+    delay(100);
 }
