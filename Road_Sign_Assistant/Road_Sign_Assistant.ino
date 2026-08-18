@@ -7,7 +7,7 @@ const char* ssid = "bbj";
 const char* password = "32145678";
 
 // 2. Put your computer's IPv4 address here (keep the :5000/upload at the end)
-const char* serverUrl = "http://192.168.137.1:5000/upload";
+const char* serverUrl = "http://192.168.1.4:5000/upload";
 
 // AI-Thinker Pin Definitions
 #define PWDN_GPIO_NUM     32
