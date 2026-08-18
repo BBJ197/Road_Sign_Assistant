@@ -1,41 +1,66 @@
-from flask import Flask, request
+from flask import Flask, request, Response
 import cv2
 import numpy as np
 
 app = Flask(__name__)
 
-@app.route('/', methods=['GET'])
-def home():
-    return "The Python Server is running! Waiting for ESP32-CAM video frames on /upload..."
+# Global buffer to hold the latest frame
+latest_frame = None
 
 @app.route('/upload', methods=['POST'])
 def receive_frame():
-    # Get raw JPEG bytes sent from ESP32-CAM
+    global latest_frame
     img_data = request.data
     if not img_data:
         return "No image data", 400
     
-    # Convert binary data to a NumPy array for OpenCV
     np_arr = np.frombuffer(img_data, np.uint8)
     frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
     
     if frame is None:
         return "Invalid image", 400
 
-    # --- OpenCV Traffic Sign Processing Goes Here ---
-    # Example: Draw text on the frame
-    cv2.putText(frame, "ESP32-CAM Internet Stream", (10, 30), 
-                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-    
-    # Show live feed in an OpenCV window
-    cv2.imshow("Traffic Sign Detection System", frame)
-    
-    # Press 'q' to close the window
-    if cv2.waitKey(1) & 0xFF == ord('q'):
-        cv2.destroyAllWindows()
-        
+    # Store frame for web streaming
+    latest_frame = frame
+
     return "OK", 200
 
+def generate_stream():
+    global latest_frame
+    while True:
+        if latest_frame is not None:
+            # Encode frame back to JPEG for the browser
+            ret, buffer = cv2.imencode('.jpg', latest_frame)
+            if not ret:
+                continue
+            frame_bytes = buffer.tobytes()
+
+            yield (b'--frame\r\n'
+                   b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
+
+@app.route('/video_feed')
+def video_feed():
+    return Response(generate_stream(),
+                    mimetype='multipart/x-mixed-replace; boundary=frame')
+
+@app.route('/')
+def home():
+    return '''
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>ESP32-CAM Live Video Stream</title>
+        <style>
+            body { font-family: sans-serif; text-align: center; background: #111; color: #fff; padding-top: 30px; }
+            img { border: 3px solid #00ffcc; border-radius: 8px; max-width: 90%; }
+        </style>
+    </head>
+    <body>
+        <h2>ESP32-CAM Live Stream (Internet Feed)</h2>
+        <img src="/video_feed" alt="Waiting for camera stream..." />
+    </body>
+    </html>
+    '''
+
 if __name__ == '__main__':
-    # Run server locally on port 5000
     app.run(host='0.0.0.0', port=80)
