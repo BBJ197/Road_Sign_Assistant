@@ -4,6 +4,10 @@ import numpy as np
 
 app = Flask(__name__)
 
+@app.route('/', methods=['GET'])
+def home():
+    return "The Python Server is running! Waiting for ESP32-CAM video frames on /upload..."
+
 @app.route('/upload', methods=['POST'])
 def receive_frame():
     # Get raw JPEG bytes sent from ESP32-CAM
