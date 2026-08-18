@@ -3,11 +3,19 @@ import cv2
 import numpy as np
 import time
 import threading
+import requests
 from PIL import Image
 from transformers import ViTForImageClassification, ViTImageProcessor
 import torch
 
 app = Flask(__name__)
+
+# ---------------------------------------------------------------------------
+# ESP32-CAM's local IP address - copy this from the ESP32's serial monitor
+# output ("ESP32-CAM IP address: ...") after it connects to WiFi.
+# ---------------------------------------------------------------------------
+ESP32_IP = "192.168.43.XXX"  # <-- update with your ESP32's actual IP
+ESP32_DRIVE_URL = f"http://{ESP32_IP}/drive"
 
 # ---------------------------------------------------------------------------
 # Shared state, protected by a lock
@@ -215,15 +223,77 @@ def video_feed():
     return Response(generate_stream(), mimetype='multipart/x-mixed-replace; boundary=frame')
 
 
+@app.route('/drive/<cmd>')
+def drive(cmd):
+    """Relays a drive command from the phone to the ESP32, which forwards
+    it to the Uno over UART. cmd is one of F/B/L/R/S."""
+    cmd = cmd.upper()
+    if cmd not in ('F', 'B', 'L', 'R', 'S'):
+        return "Invalid command", 400
+
+    try:
+        r = requests.get(ESP32_DRIVE_URL, params={"cmd": cmd}, timeout=2)
+        return f"Sent {cmd}, ESP32 responded {r.status_code}", 200
+    except requests.exceptions.RequestException as e:
+        return f"Failed to reach ESP32: {e}", 502
+
+
 @app.route('/')
 def home():
     return '''
     <!DOCTYPE html>
     <html>
-    <head><title>Local ESP32-CAM Stream</title></head>
-    <body style="background:#111; color:#fff; text-align:center; padding-top:30px; font-family:sans-serif;">
-        <h2>Local Hotspot Vision Stream</h2>
-        <img src="/video_feed" style="border:3px solid #00ffcc; border-radius:8px; max-width:90%;" />
+    <head>
+        <title>Road Sign Assistant + RC Control</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <style>
+            body { background:#111; color:#fff; text-align:center; padding-top:20px; font-family:sans-serif; }
+            img { border:3px solid #00ffcc; border-radius:8px; max-width:95%; }
+            .pad { display:grid; grid-template-columns:70px 70px 70px; grid-template-rows:70px 70px 70px;
+                   gap:8px; justify-content:center; margin:25px auto; }
+            .pad button { font-size:1.5em; border-radius:10px; border:none; background:#00ffcc;
+                          color:#111; touch-action: manipulation; user-select:none; }
+            .pad button:active { background:#00cca3; }
+            #fwd { grid-column:2; grid-row:1; }
+            #left { grid-column:1; grid-row:2; }
+            #stop { grid-column:2; grid-row:2; background:#ff4444; }
+            #right { grid-column:3; grid-row:2; }
+            #back { grid-column:2; grid-row:3; }
+        </style>
+    </head>
+    <body>
+        <h2>Road Sign Assistant</h2>
+        <img src="/video_feed" />
+
+        <div class="pad">
+            <button id="fwd">&uarr;</button>
+            <button id="left">&larr;</button>
+            <button id="stop">&#9632;</button>
+            <button id="right">&rarr;</button>
+            <button id="back">&darr;</button>
+        </div>
+
+        <script>
+            function sendCmd(c) {
+                fetch('/drive/' + c).catch(() => {});
+            }
+
+            function bindHold(id, cmd) {
+                const el = document.getElementById(id);
+                // Press and hold to move, release to stop - works for touch and mouse
+                el.addEventListener('touchstart', e => { e.preventDefault(); sendCmd(cmd); });
+                el.addEventListener('touchend',   e => { e.preventDefault(); sendCmd('S'); });
+                el.addEventListener('mousedown',  () => sendCmd(cmd));
+                el.addEventListener('mouseup',    () => sendCmd('S'));
+                el.addEventListener('mouseleave', () => sendCmd('S'));
+            }
+
+            bindHold('fwd', 'F');
+            bindHold('back', 'B');
+            bindHold('left', 'L');
+            bindHold('right', 'R');
+            document.getElementById('stop').addEventListener('click', () => sendCmd('S'));
+        </script>
     </body>
     </html>
     '''
