@@ -15,7 +15,7 @@ An AI-powered road sign recognition system using ESP32-CAM, computer vision and 
 ## Tech Stack
 
 <p>
-  <img src="https://skillicons.dev/icons?i=python,flask,opencv,pytorch,arduino" />
+  <img src="https://skillicons.dev/icons?i=python,opencv,pytorch,arduino" />
 </p>
 
 ## Hardware
